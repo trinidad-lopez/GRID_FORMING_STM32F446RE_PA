@@ -37,6 +37,8 @@
 
 #include <string.h>
 #include "stm32f446xx.h"
+#include "stm32f446xx_control.h"
+#include "stm32f446xx_protocol.h"
 
 uint8_t testvar = 0;
  
@@ -74,9 +76,16 @@ int main(void)
 	LED_GPIOInits();
 	while(1)
 	{
-		Protocol_ADCCalibration();
+        if (Protocol_ADCCalibrationPending())
+        {
+            float scales[4];
+            float offsets[4];
+            Control_GetADCCalibration(scales, offsets);
+            Protocol_ADCCalibration(scales, offsets);
+        }
+
 		Protocol_HeartBeat();
-		Protocol_Telemetry();
+        if (Control_IsRunning()) Protocol_Telemetry();
 	}
 	return 0;
 }
@@ -141,37 +150,22 @@ void DMA1_Stream5_IRQHandler(void)
 	Protocol_DMAx_RX_IRQHandling();
 }
 
-/*********************************************************************************************************************************************************************
- * @fn                     TIM2_IRQHandler
- *
- * @brief                  Handles Interrupts of timer for Sampling Rate.
- * 
- * @param                  values – Pointer to a float array where processed sensor values will be stored (size ≥ 5).
- *
- * @return                 uint8_t – Returns `valid_send` flag indicating whether new data was stored (FLAG_SET or FLAG_RESET).
- * 
- * @note                   - Calls function to reads sensor values.
- *                         - Reads flag to set Telemetry to Enable.
- *                         - Call function to compute PWM duty cycles.
- *
- * @Requirements           7.2.2 [010.C10] [020.C10]
- * 
- *********************************************************************************************************************************************************************/
-
+/* TIM2 drives ADC sampling and PWM control and queues each telemetry sample. */
 void TIM2_IRQHandler(void)
 {
-	TIM2_IRQHandling();
+    TIM2_IRQHandling();
+    Control_ReadSensors();
+    Control_DutyCycle();
 
-	if (Control_ReadSensors(NULL) == FLAG_RESET)
-    {
-        uint16_t adc_values[4];
-        float elapsed_time;
-        Control_GetRawADCValues(adc_values, &elapsed_time);
-        Protocol_Telemetry_EN(adc_values, elapsed_time);
-    }
-	
-	Control_DutyCycle();
+    uint16_t adc_values[4];
+    float elapsed_time;
+    Control_GetRawADCValues(adc_values, &elapsed_time);
 
+    /* A higher-priority power-off interrupt can clear the queue. */
+    uint32_t primask;
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
+    if (Control_IsRunning()) Protocol_QueueTelemetry(adc_values, elapsed_time);
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
 }
 
 /*********************************************************************************************************************************************************************
@@ -207,6 +201,7 @@ void executeCommand(uint8_t command)
 		SET_CLOSED_LOOP_MODE(heartbeat[0]);
 	}
 	Control_Mode(heartbeat); //Introduce Power & Loop values
+    if (!Control_IsRunning()) Protocol_ClearTelemetry();
 	LED_Indicator();
 }
 
@@ -242,6 +237,7 @@ void EXTI15_10_IRQHandler(void)
 	} 
 
 	Control_Mode(heartbeat); //Introduce Power & Loop values (TO-DO: maybe change to main.c)
+    if (!Control_IsRunning()) Protocol_ClearTelemetry();
 	LED_Indicator();
 }
 

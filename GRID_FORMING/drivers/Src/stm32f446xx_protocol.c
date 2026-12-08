@@ -7,7 +7,6 @@
 
 #include <string.h>
 
-#include "stm32f446xx_control.h"
 #include "stm32f446xx_protocol.h"
 
 static USART_Handle_t USARTxHandle;
@@ -18,14 +17,32 @@ static DMA_Handle_t DMAx_TXHandle;		//DMA USART	sending packages
 
 static DMA_Handle_t DMAx_RXHandle;		//DMA USART receive packages
 
-static uint8_t *pStatus;
+static const volatile uint8_t *pStatus;
 static uint8_t *pFrequency;
 
 uint8_t heartbeat_package[7];
-/* $R, four packed 12-bit counts (V, C, F, D), then a big-endian float Z. */
-enum { TELEMETRY_PAYLOAD_SIZE = 6 + sizeof(uint32_t) };
-static uint8_t telemetry_pending[TELEMETRY_PAYLOAD_SIZE];
-static uint8_t telemetry_package[2 + TELEMETRY_PAYLOAD_SIZE] = {'$', 'R'};
+enum
+{
+    TELEMETRY_SAMPLE_SIZE = 6 + sizeof(uint32_t),
+    TELEMETRY_BATCH_SIZE = 8,
+    TELEMETRY_QUEUE_CAPACITY = 16,
+    TELEMETRY_HEADER_SIZE = 3,
+};
+
+/* $B, sample count, then packed ADC counts and a big-endian timestamp per sample. */
+static uint8_t telemetry_tx_buffer[TELEMETRY_HEADER_SIZE + TELEMETRY_BATCH_SIZE * TELEMETRY_SAMPLE_SIZE] =
+    {'$', 'B', TELEMETRY_BATCH_SIZE};
+
+typedef struct
+{
+    uint16_t adc_values[4];
+    float elapsed_time;
+} TelemetrySample;
+
+static TelemetrySample telemetry_queue[TELEMETRY_QUEUE_CAPACITY];
+static uint8_t telemetry_read_index;
+static uint8_t telemetry_write_index;
+static volatile uint8_t telemetry_sample_count;
 
 /* $C followed by four big-endian (scale, offset) float pairs in V, C, F, D order. */
 static uint8_t adc_calibration_package[2 + 8 * sizeof(uint32_t)] = {'$', 'C'};
@@ -34,8 +51,7 @@ static volatile uint8_t adc_calibration_requested;
 
 uint8_t receive_data[3];
 
-uint8_t dma_ready;				//Flag DMA Ready to use (Free)
-uint8_t telemetry_status;		//Flag Telemetry send request
+volatile uint8_t dma_ready;				//Flag DMA Ready to use (Free)
 uint8_t heartbeat_status;		//Flag HeatBeat send request
 
 #define DMA_TR_NONE			0
@@ -463,19 +479,22 @@ void Protocol_HeartBeat(void)
 	DMA_StartTransfer(&DMAx_TXHandle);
 }
 
-void Protocol_ADCCalibration(void)
+uint8_t Protocol_ADCCalibrationPending(void)
 {
-    if (dma_ready == DISABLE || !adc_calibration_requested) return;
+    return adc_calibration_requested && dma_ready != DISABLE;
+}
+
+void Protocol_ADCCalibration(const float scales[4], const float offsets[4])
+{
+    if (!Protocol_ADCCalibrationPending()) return;
 
     adc_calibration_requested = 0;
-    Control_ADCCalibration calibration[4];
-    Control_GetADCCalibration(calibration);
     uint8_t *payload = &adc_calibration_package[2];
     for (uint8_t channel = 0; channel < 4; channel++)
     {
-        Protocol_WriteFloat(payload, calibration[channel].scale);
+        Protocol_WriteFloat(payload, scales[channel]);
         payload += sizeof(uint32_t);
-        Protocol_WriteFloat(payload, calibration[channel].offset);
+        Protocol_WriteFloat(payload, offsets[channel]);
         payload += sizeof(uint32_t);
     }
 
@@ -487,59 +506,81 @@ void Protocol_ADCCalibration(void)
     DMA_StartTransfer(&DMAx_TXHandle);
 }
 
-/* Publish the newest telemetry payload from the sampling interrupt. */
-void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time)
+void Protocol_QueueTelemetry(const uint16_t adc_values[4], float elapsed_time)
 {
-    uint8_t *payload = telemetry_pending;
+    TelemetrySample *sample = &telemetry_queue[telemetry_write_index];
+    memcpy(sample->adc_values, adc_values, sizeof(sample->adc_values));
+    sample->elapsed_time = elapsed_time;
+    telemetry_write_index = (telemetry_write_index + 1) % TELEMETRY_QUEUE_CAPACITY;
+
+    if (telemetry_sample_count == TELEMETRY_QUEUE_CAPACITY)
+    {
+        telemetry_read_index = (telemetry_read_index + 1) % TELEMETRY_QUEUE_CAPACITY;
+    }
+    else
+    {
+        telemetry_sample_count++;
+    }
+}
+
+void Protocol_ClearTelemetry(void)
+{
+    uint32_t primask;
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
+    telemetry_read_index = telemetry_write_index;
+    telemetry_sample_count = 0;
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
+}
+
+static void Protocol_WriteSample(uint8_t *payload, const TelemetrySample *sample)
+{
     for (uint8_t pair = 0; pair < 2; pair++)
     {
-        uint16_t first = adc_values[pair * 2];
-        uint16_t second = adc_values[pair * 2 + 1];
+        uint16_t first = sample->adc_values[pair * 2];
+        uint16_t second = sample->adc_values[pair * 2 + 1];
         payload[0] = (uint8_t)(first >> 4);
         payload[1] = (uint8_t)((first << 4) | (second >> 8));
         payload[2] = (uint8_t)second;
         payload += 3;
     }
-
-    Protocol_WriteFloat(payload, elapsed_time);
-    telemetry_status = ENABLE;
+    Protocol_WriteFloat(payload, sample->elapsed_time);
 }
 
-/**
- * @fn				Protocol_Telemetry
- *
- * @brief			-Sends Telemetry package in USART through DMA
- *
- * @param[in]		-none
- *
- * @return			-none
- *
- * @note			-none
- * 
- * @Requirement		7.3.2 [020.C10]
- * 
- * @calls			USART_ClearFlag
- * 					DMA_SetAdresses
- * 					DMA_StartTransfer
- * 
- */
 void Protocol_Telemetry(void)
 {
-	if(dma_ready == DISABLE) return;
-	if(telemetry_status == DISABLE) return;
-	USART_ClearFlag(USARTxHandle.pUSARTx, USART_TC_FLAG);
+    if (dma_ready == DISABLE || telemetry_sample_count < TELEMETRY_BATCH_SIZE) return;
+
+    TelemetrySample batch[TELEMETRY_BATCH_SIZE];
     uint32_t primask;
-    /* Keep the ADC counts and timestamp from the same sample. */
+    /* Copy out of the ring before TIM2 can overwrite any of these entries. */
     __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
-    memcpy(&telemetry_package[2], telemetry_pending, sizeof(telemetry_pending));
+    if (telemetry_sample_count < TELEMETRY_BATCH_SIZE)
+    {
+        __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
+        return;
+    }
+
+    for (uint8_t index = 0; index < TELEMETRY_BATCH_SIZE; index++)
+    {
+        batch[index] = telemetry_queue[telemetry_read_index];
+        telemetry_read_index = (telemetry_read_index + 1) % TELEMETRY_QUEUE_CAPACITY;
+    }
+    telemetry_sample_count -= TELEMETRY_BATCH_SIZE;
+    dma_ready = DISABLE;
+    dma_transfer_mode = DMA_TR_TELEMETRY;
     __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
 
-	dma_ready = DISABLE;
-	dma_transfer_mode = DMA_TR_TELEMETRY;
+    /* This buffer belongs to the transfer until the TX completion interrupt. */
+    for (uint8_t index = 0; index < TELEMETRY_BATCH_SIZE; index++)
+    {
+        Protocol_WriteSample(&telemetry_tx_buffer[TELEMETRY_HEADER_SIZE + index * TELEMETRY_SAMPLE_SIZE],
+                             &batch[index]);
+    }
 
-	DMA_SetAddresses(&DMAx_TXHandle, (void*)telemetry_package, (void*)&USARTxHandle.pUSARTx->DR);
-	DMA_ConfigureBuffer(&DMAx_TXHandle, sizeof(telemetry_package));
-	DMA_StartTransfer(&DMAx_TXHandle);
+    USART_ClearFlag(USARTxHandle.pUSARTx, USART_TC_FLAG);
+    DMA_SetAddresses(&DMAx_TXHandle, (void*)telemetry_tx_buffer, (void*)&USARTxHandle.pUSARTx->DR);
+    DMA_ConfigureBuffer(&DMAx_TXHandle, sizeof(telemetry_tx_buffer));
+    DMA_StartTransfer(&DMAx_TXHandle);
 }
 
 /**
@@ -603,9 +644,6 @@ void DMA_ApplicationEventCallback(DMA_Handle_t *pDMAHandle, uint8_t ApEv)
 			if(dma_transfer_mode == DMA_TR_HEARTBEAT)
 			{
 				heartbeat_status = DISABLE;
-			}else if(dma_transfer_mode == DMA_TR_TELEMETRY)
-			{
-				telemetry_status = DISABLE;
 			}
 			dma_transfer_mode = DMA_TR_NONE;
 		}

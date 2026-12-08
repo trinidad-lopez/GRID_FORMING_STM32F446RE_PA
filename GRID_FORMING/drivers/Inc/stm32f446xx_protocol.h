@@ -25,11 +25,13 @@ void Protocol_HeartBeat(void);
 
 void Protocol_HeartBeat_EN(void);
 
-void Protocol_ADCCalibration(void);
+uint8_t Protocol_ADCCalibrationPending(void);
+void Protocol_ADCCalibration(const float scales[4], const float offsets[4]);
 
+/* Called by the sampling interrupt. A full buffer drops the oldest sample. */
+void Protocol_QueueTelemetry(const uint16_t adc_values[4], float elapsed_time);
+void Protocol_ClearTelemetry(void);
 void Protocol_Telemetry(void);
-
-void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time);
 
 __weak void executeCommand(uint8_t command);
 

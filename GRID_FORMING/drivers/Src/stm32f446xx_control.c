@@ -5,8 +5,6 @@
  *      Author: jiperez
  */
 
-#include <stddef.h>
-
 #include "stm32f446xx_control.h"
 
 static GPIO_Handle_t PWM_EN;
@@ -26,8 +24,6 @@ static TIM_Handle_t TIM_4;
 static PWM_Config_t TIM4_PWM_Channel_1;
 static PWM_Config_t TIM4_PWM_Channel_2;
 
-int valid_send = FLAG_SET;		//Flag to indicate when data packet is ready to be sent
-int sent = 0;
 
 /*Buffers to store quarter of a period of cos and i_L*/
 /*For every shifted signal it is needed a buffer*/
@@ -91,7 +87,7 @@ float coseno[160] = {0, 0.039259815759068610041548907929609, 0.07845909572784494
 __vo uint16_t u_control_pos;
 __vo uint16_t u_control_neg;
 
-uint8_t systemState;
+volatile uint8_t systemState;
 uint8_t status[2];
 
 /*********************************************************************************************************************************************************************
@@ -902,36 +898,37 @@ void Control_GetConvertedValues(float values[5])
 
 void Control_GetRawADCValues(uint16_t values[4], float *elapsed_time)
 {
+    uint32_t primask;
+    /* TIM2 updates the counts and timestamp as one snapshot. */
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
     for (uint8_t channel = 0; channel < 4; channel++)
     {
         values[channel] = sensor_adc_values[channel];
     }
     *elapsed_time = ElapsedTime;
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
 }
 
-void Control_GetADCCalibration(Control_ADCCalibration calibration[4])
+void Control_GetADCCalibration(float scales[4], float offsets[4])
 {
-    calibration[0] = (Control_ADCCalibration){
-        ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K / ADC_RESOLUTION,
-        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K
-    };
-    calibration[1] = (Control_ADCCalibration){
-        ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K / ADC_RESOLUTION,
-        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K
-    };
-    calibration[2] = (Control_ADCCalibration){
-        ADC_VOLTAGE_REF * ADC_INV_CURRENT_K / ADC_RESOLUTION,
-        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_INV_CURRENT_K
-    };
-    calibration[3] = (Control_ADCCalibration){ADC_DC_VOLTAGE_K / ADC_RESOLUTION, 0.0f};
+    scales[0] = ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K / ADC_RESOLUTION;
+    offsets[0] = -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K;
+    scales[1] = ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K / ADC_RESOLUTION;
+    offsets[1] = -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K;
+    scales[2] = ADC_VOLTAGE_REF * ADC_INV_CURRENT_K / ADC_RESOLUTION;
+    offsets[2] = -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_INV_CURRENT_K;
+    scales[3] = ADC_DC_VOLTAGE_K / ADC_RESOLUTION;
+    offsets[3] = 0.0f;
 }
 
-/* Update the control inputs each tick and request telemetry every fourth tick.
- * Pass NULL to skip copying the converted values.
- */
-uint8_t Control_ReadSensors(float* values)
+uint8_t Control_IsRunning(void)
 {
-	sent++;
+    return (systemState & (1u << SYSTEM_STATUS_FLAG)) != 0;
+}
+
+/* Update the ADC snapshot and the control inputs on each sampling tick. */
+void Control_ReadSensors(void)
+{
 	index++;
     sensor_adc_values[0] = raw_sensor_value[0];
     sensor_adc_values[2] = raw_sensor_value[1];
@@ -946,16 +943,6 @@ uint8_t Control_ReadSensors(float* values)
 
 	if(index >= 160) index = RESET; //Resets index after one full cycle of 60 Hz at 9.6 kHz sampling rate
 
-	if(sent == 4)
-	{
-		if (values != NULL) Control_GetConvertedValues(values);
-		valid_send = FLAG_RESET;
-		sent = RESET;
-	}else
-	{
-		valid_send = FLAG_SET;
-	}
-	return valid_send;
 }
 
 /*********************************************************************************************************************************************************************

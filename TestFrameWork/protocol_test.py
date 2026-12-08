@@ -3,13 +3,16 @@ import math
 import serial
 import time
 import struct
+from collections import deque
 
 ser = serial.Serial()
 adc_calibration = None
+telemetry_samples = deque()
 
 def usartConfig(port='COM6'):
     global adc_calibration
     adc_calibration = None
+    telemetry_samples.clear()
     ser.baudrate = 2200000
     ser.port = port
     ser.timeout = None
@@ -22,6 +25,9 @@ def usartConfig(port='COM6'):
 TELEMETRY_VALUES = struct.Struct('!5f')
 RAW_TELEMETRY_SIZE = 10
 TELEMETRY_SIZES = {b'T': TELEMETRY_VALUES.size, b'R': RAW_TELEMETRY_SIZE}
+TELEMETRY_KINDS = (*TELEMETRY_SIZES, b'B')
+# The firmware's DMA interface accepts at most 255 bytes per transfer.
+MAX_BATCH_SAMPLES = (255 - 3) // RAW_TELEMETRY_SIZE
 TELEMETRY_FIELDS = ('V', 'C', 'F', 'D', 'Z')
 ADC_CALIBRATION = struct.Struct('!8f')
 
@@ -47,6 +53,15 @@ def _extract_frames(pending):
         if kind in TELEMETRY_SIZES:
             body = header + 2
             size = TELEMETRY_SIZES[kind]
+        elif kind == b'B':
+            if len(pending) - header < 3:
+                break
+            count = pending[header + 2]
+            if not 1 <= count <= MAX_BATCH_SAMPLES:
+                offset = header + 1
+                continue
+            body = header + 3
+            size = count * RAW_TELEMETRY_SIZE
         elif kind == b'C':
             body = header + 2
             size = ADC_CALIBRATION.size
@@ -99,8 +114,17 @@ def readHeartBeat():
 
 
 def readTelemetry():
-    kind, payload = _read_frame(TELEMETRY_SIZES)
-    calibration = getADCCalibration() if kind == b'R' else None
+    if not telemetry_samples:
+        kind, payload = _read_frame(TELEMETRY_KINDS)
+        if kind == b'B':
+            telemetry_samples.extend(
+                (kind, payload[offset:offset + RAW_TELEMETRY_SIZE])
+                for offset in range(0, len(payload), RAW_TELEMETRY_SIZE)
+            )
+        else:
+            telemetry_samples.append((kind, payload))
+    kind, payload = telemetry_samples.popleft()
+    calibration = getADCCalibration() if kind != b'T' else None
     return len(payload), kind, _decode_telemetry(kind, payload, calibration)
 
 
@@ -172,6 +196,7 @@ def testThroughput(duration):
     ser.timeout = min(0.02, duration)
     byte_count = 0
     telemetry_count = 0
+    sample_count = 0
     payload_bytes = 0
     first_sample = None
     pending = bytearray()
@@ -183,29 +208,32 @@ def testThroughput(duration):
         pending.extend(received)
 
         for kind, payload in _extract_frames(pending):
-            if kind in TELEMETRY_SIZES:
+            if kind in TELEMETRY_KINDS:
                 telemetry_count += 1
+                sample_count += len(payload) // RAW_TELEMETRY_SIZE if kind == b'B' else 1
                 payload_bytes += len(payload)
                 if first_sample is None:
-                    first_sample = kind, payload
+                    first_sample = kind, payload[:RAW_TELEMETRY_SIZE] if kind == b'B' else payload
 
     elapsed = time.perf_counter() - start
     parity_bits = int(ser.parity != serial.PARITY_NONE)
     bits_per_character = 1 + ser.bytesize + parity_bits + ser.stopbits
     wire_rate = byte_count * bits_per_character / elapsed
     data_capacity = ser.baudrate * ser.bytesize / bits_per_character
-    print(f"Received {byte_count:,} bytes and {telemetry_count:,} telemetry frames in {elapsed:.3f} s")
+    print(f"Received {byte_count:,} bytes and {sample_count:,} samples "
+          f"in {telemetry_count:,} telemetry frames over {elapsed:.3f} s")
     print(f"Serial data throughput (all received bytes): {byte_count * ser.bytesize / elapsed:,.0f} bit/s")
     payload_rate = payload_bytes * 8 / elapsed
     print(f"Telemetry payload throughput: {payload_rate:,.0f} bit/s")
-    print(f"Telemetry sample rate: {telemetry_count / elapsed:,.1f} samples/s")
+    print(f"Telemetry sample rate: {sample_count / elapsed:,.1f} samples/s")
+    print(f"Telemetry frame rate: {telemetry_count / elapsed:,.1f} frames/s")
     print(f"Estimated UART wire throughput (with framing): {wire_rate:,.0f} bit/s")
     print(f"Theoretical UART line rate: {ser.baudrate:,} bit/s")
     print(f"Theoretical serial data capacity: {data_capacity:,.0f} bit/s")
     print(f"Estimated line utilization: {wire_rate / ser.baudrate:.1%}")
     if first_sample is not None:
         kind, payload = first_sample
-        if kind == b'R' and adc_calibration is None:
+        if kind != b'T' and adc_calibration is None:
             print("Raw telemetry received, but the board did not supply ADC calibration.")
         else:
             values = _decode_telemetry(kind, payload, adc_calibration)
