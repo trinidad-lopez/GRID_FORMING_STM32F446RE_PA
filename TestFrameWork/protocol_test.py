@@ -7,11 +7,13 @@ from collections import deque
 
 ser = serial.Serial()
 adc_calibration = None
+sampling_hz = None
 telemetry_samples = deque()
 
 def usartConfig(port='COM6'):
-    global adc_calibration
+    global adc_calibration, sampling_hz
     adc_calibration = None
+    sampling_hz = None
     telemetry_samples.clear()
     ser.baudrate = 2200000
     ser.port = port
@@ -23,25 +25,51 @@ def usartConfig(port='COM6'):
 
 
 TELEMETRY_VALUES = struct.Struct('!5f')
-RAW_TELEMETRY_SIZE = 10
+ADC_SAMPLE_SIZE = 6
+TIMESTAMP = struct.Struct('!f')
+RAW_TELEMETRY_SIZE = ADC_SAMPLE_SIZE + TIMESTAMP.size
 TELEMETRY_SIZES = {b'T': TELEMETRY_VALUES.size, b'R': RAW_TELEMETRY_SIZE}
-TELEMETRY_KINDS = (*TELEMETRY_SIZES, b'B')
+BATCH_LAYOUTS = {b'B': (0, RAW_TELEMETRY_SIZE), b'Q': (TIMESTAMP.size, ADC_SAMPLE_SIZE)}
+TELEMETRY_KINDS = (*TELEMETRY_SIZES, *BATCH_LAYOUTS)
 # The firmware's DMA interface accepts at most 255 bytes per transfer.
-MAX_BATCH_SAMPLES = (255 - 3) // RAW_TELEMETRY_SIZE
+MAX_BATCH_BYTES = 255
 TELEMETRY_FIELDS = ('V', 'C', 'F', 'D', 'Z')
 ADC_CALIBRATION = struct.Struct('!8f')
 
 
-def _decode_telemetry(kind, payload, calibration=None):
+def _decode_telemetry(kind, payload, calibration=None, elapsed_time=None):
     if kind == b'T':
         return TELEMETRY_VALUES.unpack(payload)
 
     first_pair = int.from_bytes(payload[:3], 'big')
     second_pair = int.from_bytes(payload[3:6], 'big')
     counts = (first_pair >> 12, first_pair & 0xFFF, second_pair >> 12, second_pair & 0xFFF)
-    elapsed_time, = struct.unpack_from('!f', payload, 6)
+    if elapsed_time is None:
+        elapsed_time, = TIMESTAMP.unpack_from(payload, ADC_SAMPLE_SIZE)
     values = tuple(count * scale + offset for count, (scale, offset) in zip(counts, calibration))
     return (*values, elapsed_time)
+
+
+def _telemetry_samples(kind, payload):
+    if kind not in BATCH_LAYOUTS:
+        yield payload, None
+        return
+
+    prefix_size, sample_size = BATCH_LAYOUTS[kind]
+    first_time = TIMESTAMP.unpack_from(payload)[0] if prefix_size else None
+    for index, offset in enumerate(range(prefix_size, len(payload), sample_size)):
+        elapsed_time = first_time
+        if first_time is not None and index:
+            if sampling_hz is None:
+                raise ValueError('No sampling frequency received in the heartbeat')
+            elapsed_time += index / sampling_hz
+        yield payload[offset:offset + sample_size], elapsed_time
+
+
+def _record_heartbeat(payload):
+    global sampling_hz
+    if payload[1]:
+        sampling_hz = payload[1] * 100
 
 
 def _extract_frames(pending):
@@ -53,15 +81,16 @@ def _extract_frames(pending):
         if kind in TELEMETRY_SIZES:
             body = header + 2
             size = TELEMETRY_SIZES[kind]
-        elif kind == b'B':
+        elif kind in BATCH_LAYOUTS:
             if len(pending) - header < 3:
                 break
             count = pending[header + 2]
-            if not 1 <= count <= MAX_BATCH_SAMPLES:
+            prefix_size, sample_size = BATCH_LAYOUTS[kind]
+            size = prefix_size + count * sample_size
+            if not count or size + 3 > MAX_BATCH_BYTES:
                 offset = header + 1
                 continue
             body = header + 3
-            size = count * RAW_TELEMETRY_SIZE
         elif kind == b'C':
             body = header + 2
             size = ADC_CALIBRATION.size
@@ -95,6 +124,8 @@ def _read_frame(wanted=None, deadline=None):
             continue
         pending.extend(received)
         for kind, payload in _extract_frames(pending):
+            if kind == b'S':
+                _record_heartbeat(payload)
             if wanted is None or kind in wanted:
                 return kind, payload
     raise TimeoutError("Timed out waiting for a protocol frame")
@@ -109,23 +140,25 @@ def readPacket():
 
 def readHeartBeat():
     kind, payload = _read_frame((b'S',))
-    status, frequency, reserved = struct.unpack('!bb2s', payload)
+    status, frequency, reserved = struct.unpack('!bB2s', payload)
     return len(payload), kind, status, frequency, reserved
 
 
 def readTelemetry():
     if not telemetry_samples:
         kind, payload = _read_frame(TELEMETRY_KINDS)
-        if kind == b'B':
-            telemetry_samples.extend(
-                (kind, payload[offset:offset + RAW_TELEMETRY_SIZE])
-                for offset in range(0, len(payload), RAW_TELEMETRY_SIZE)
-            )
-        else:
-            telemetry_samples.append((kind, payload))
-    kind, payload = telemetry_samples.popleft()
+        if kind == b'Q' and sampling_hz is None:
+            previous_timeout = ser.timeout
+            ser.timeout = 0.05
+            try:
+                _read_frame((b'S',), deadline=time.monotonic() + 2)
+            finally:
+                ser.timeout = previous_timeout
+        telemetry_samples.extend((kind, sample, elapsed_time)
+                                 for sample, elapsed_time in _telemetry_samples(kind, payload))
+    kind, payload, elapsed_time = telemetry_samples.popleft()
     calibration = getADCCalibration() if kind != b'T' else None
-    return len(payload), kind, _decode_telemetry(kind, payload, calibration)
+    return len(payload), kind, _decode_telemetry(kind, payload, calibration, elapsed_time)
 
 
 def getADCCalibration():
@@ -208,12 +241,18 @@ def testThroughput(duration):
         pending.extend(received)
 
         for kind, payload in _extract_frames(pending):
+            if kind == b'S':
+                _record_heartbeat(payload)
             if kind in TELEMETRY_KINDS:
                 telemetry_count += 1
-                sample_count += len(payload) // RAW_TELEMETRY_SIZE if kind == b'B' else 1
+                if kind in BATCH_LAYOUTS:
+                    prefix_size, sample_size = BATCH_LAYOUTS[kind]
+                    sample_count += (len(payload) - prefix_size) // sample_size
+                else:
+                    sample_count += 1
                 payload_bytes += len(payload)
                 if first_sample is None:
-                    first_sample = kind, payload[:RAW_TELEMETRY_SIZE] if kind == b'B' else payload
+                    first_sample = kind, payload
 
     elapsed = time.perf_counter() - start
     parity_bits = int(ser.parity != serial.PARITY_NONE)
@@ -236,8 +275,16 @@ def testThroughput(duration):
         if kind != b'T' and adc_calibration is None:
             print("Raw telemetry received, but the board did not supply ADC calibration.")
         else:
-            values = _decode_telemetry(kind, payload, adc_calibration)
+            samples = _telemetry_samples(kind, payload)
+            sample, elapsed_time = next(samples)
+            values = _decode_telemetry(kind, sample, adc_calibration, elapsed_time)
             print(f"First decoded sample: {dict(zip(TELEMETRY_FIELDS, values))}")
+            if kind == b'Q' and sampling_hz is not None:
+                last_time = elapsed_time
+                for _, last_time in samples:
+                    pass
+                print(f"First batch timestamps: {elapsed_time:.9f} to {last_time:.9f} s "
+                      f"(heartbeat sampling rate: {sampling_hz:,} Hz)")
 
 
 if __name__ == "__main__":

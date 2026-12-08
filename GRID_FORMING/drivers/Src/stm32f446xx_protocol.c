@@ -23,15 +23,15 @@ static uint8_t *pFrequency;
 uint8_t heartbeat_package[7];
 enum
 {
-    TELEMETRY_SAMPLE_SIZE = 6 + sizeof(uint32_t),
+    TELEMETRY_SAMPLE_SIZE = 6,
     TELEMETRY_BATCH_SIZE = 8,
     TELEMETRY_QUEUE_CAPACITY = 16,
-    TELEMETRY_HEADER_SIZE = 3,
+    TELEMETRY_HEADER_SIZE = 3 + sizeof(uint32_t),
 };
 
-/* $B, sample count, then packed ADC counts and a big-endian timestamp per sample. */
+/* $Q, sample count, first sample's big-endian timestamp, then packed ADC counts. */
 static uint8_t telemetry_tx_buffer[TELEMETRY_HEADER_SIZE + TELEMETRY_BATCH_SIZE * TELEMETRY_SAMPLE_SIZE] =
-    {'$', 'B', TELEMETRY_BATCH_SIZE};
+    {'$', 'Q', TELEMETRY_BATCH_SIZE};
 
 typedef struct
 {
@@ -543,7 +543,6 @@ static void Protocol_WriteSample(uint8_t *payload, const TelemetrySample *sample
         payload[2] = (uint8_t)second;
         payload += 3;
     }
-    Protocol_WriteFloat(payload, sample->elapsed_time);
 }
 
 void Protocol_Telemetry(void)
@@ -571,6 +570,7 @@ void Protocol_Telemetry(void)
     __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
 
     /* This buffer belongs to the transfer until the TX completion interrupt. */
+    Protocol_WriteFloat(&telemetry_tx_buffer[3], batch[0].elapsed_time);
     for (uint8_t index = 0; index < TELEMETRY_BATCH_SIZE; index++)
     {
         Protocol_WriteSample(&telemetry_tx_buffer[TELEMETRY_HEADER_SIZE + index * TELEMETRY_SAMPLE_SIZE],
