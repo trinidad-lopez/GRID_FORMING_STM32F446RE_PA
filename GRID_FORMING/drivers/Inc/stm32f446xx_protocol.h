@@ -25,6 +25,8 @@ void Protocol_HeartBeat(void);
 
 void Protocol_HeartBeat_EN(void);
 
+void Protocol_ADCCalibration(void);
+
 void Protocol_Telemetry(void);
 
 void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time);

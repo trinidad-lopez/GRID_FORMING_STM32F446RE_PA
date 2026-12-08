@@ -7,6 +7,7 @@
 
 #include <string.h>
 
+#include "stm32f446xx_control.h"
 #include "stm32f446xx_protocol.h"
 
 static USART_Handle_t USARTxHandle;
@@ -26,6 +27,11 @@ enum { TELEMETRY_PAYLOAD_SIZE = 6 + sizeof(uint32_t) };
 static uint8_t telemetry_pending[TELEMETRY_PAYLOAD_SIZE];
 static uint8_t telemetry_package[2 + TELEMETRY_PAYLOAD_SIZE] = {'$', 'R'};
 
+/* $C followed by four big-endian (scale, offset) float pairs in V, C, F, D order. */
+static uint8_t adc_calibration_package[2 + 8 * sizeof(uint32_t)] = {'$', 'C'};
+static volatile uint8_t adc_calibration_requested;
+#define PROTOCOL_CMD_ADC_CALIBRATION 0x05
+
 uint8_t receive_data[3];
 
 uint8_t dma_ready;				//Flag DMA Ready to use (Free)
@@ -35,8 +41,19 @@ uint8_t heartbeat_status;		//Flag HeatBeat send request
 #define DMA_TR_NONE			0
 #define DMA_TR_TELEMETRY	1
 #define DMA_TR_HEARTBEAT	2
+#define DMA_TR_ADC_CALIBRATION	3
 
 uint8_t dma_transfer_mode = DMA_TR_NONE;	//Flag DMA Transfer Mode (Transfering Telemetry or HeartBeat)
+
+static void Protocol_WriteFloat(uint8_t *payload, float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    payload[0] = (uint8_t)(bits >> 24);
+    payload[1] = (uint8_t)(bits >> 16);
+    payload[2] = (uint8_t)(bits >> 8);
+    payload[3] = (uint8_t)bits;
+}
 
 USART_RegDef_t *usart[] = {USART1,USART2,USART3,UART4,UART5,USART6};
 
@@ -446,6 +463,30 @@ void Protocol_HeartBeat(void)
 	DMA_StartTransfer(&DMAx_TXHandle);
 }
 
+void Protocol_ADCCalibration(void)
+{
+    if (dma_ready == DISABLE || !adc_calibration_requested) return;
+
+    adc_calibration_requested = 0;
+    Control_ADCCalibration calibration[4];
+    Control_GetADCCalibration(calibration);
+    uint8_t *payload = &adc_calibration_package[2];
+    for (uint8_t channel = 0; channel < 4; channel++)
+    {
+        Protocol_WriteFloat(payload, calibration[channel].scale);
+        payload += sizeof(uint32_t);
+        Protocol_WriteFloat(payload, calibration[channel].offset);
+        payload += sizeof(uint32_t);
+    }
+
+    USART_ClearFlag(USARTxHandle.pUSARTx, USART_TC_FLAG);
+    dma_ready = DISABLE;
+    dma_transfer_mode = DMA_TR_ADC_CALIBRATION;
+    DMA_SetAddresses(&DMAx_TXHandle, (void*)adc_calibration_package, (void*)&USARTxHandle.pUSARTx->DR);
+    DMA_ConfigureBuffer(&DMAx_TXHandle, sizeof(adc_calibration_package));
+    DMA_StartTransfer(&DMAx_TXHandle);
+}
+
 /* Publish the newest telemetry payload from the sampling interrupt. */
 void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time)
 {
@@ -460,12 +501,7 @@ void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time)
         payload += 3;
     }
 
-    uint32_t time_bits;
-    memcpy(&time_bits, &elapsed_time, sizeof(time_bits));
-    payload[0] = (uint8_t)(time_bits >> 24);
-    payload[1] = (uint8_t)(time_bits >> 16);
-    payload[2] = (uint8_t)(time_bits >> 8);
-    payload[3] = (uint8_t)time_bits;
+    Protocol_WriteFloat(payload, elapsed_time);
     telemetry_status = ENABLE;
 }
 
@@ -525,7 +561,14 @@ void Protocol_DecodeRX(void)
 {
 	if(receive_data[0] == '$' && receive_data[1] == 'X')
 	{
-		executeCommand(receive_data[2]);
+        if (receive_data[2] == PROTOCOL_CMD_ADC_CALIBRATION)
+        {
+            adc_calibration_requested = 1;
+        }
+        else
+        {
+            executeCommand(receive_data[2]);
+        }
 	}
 	memset(receive_data, 0, DMAx_RXHandle.BufferSize);
 

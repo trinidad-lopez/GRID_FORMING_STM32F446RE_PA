@@ -65,6 +65,15 @@ void Control_GetConvertedValues(float values[5]);
 /* Latest V, C, F, D ADC counts and their elapsed time in seconds. */
 void Control_GetRawADCValues(uint16_t values[4], float *elapsed_time);
 
+typedef struct
+{
+    float scale;
+    float offset;
+} Control_ADCCalibration;
+
+/* Coefficients for value = count * scale + offset, in V, C, F, D order. */
+void Control_GetADCCalibration(Control_ADCCalibration calibration[4]);
+
 void Control_DutyCycle(void);
 
 void Control_Mode(uint8_t *status);

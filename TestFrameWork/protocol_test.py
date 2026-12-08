@@ -5,8 +5,11 @@ import time
 import struct
 
 ser = serial.Serial()
+adc_calibration = None
 
 def usartConfig(port='COM6'):
+    global adc_calibration
+    adc_calibration = None
     ser.baudrate = 2200000
     ser.port = port
     ser.timeout = None
@@ -20,28 +23,19 @@ TELEMETRY_VALUES = struct.Struct('!5f')
 RAW_TELEMETRY_SIZE = 10
 TELEMETRY_SIZES = {b'T': TELEMETRY_VALUES.size, b'R': RAW_TELEMETRY_SIZE}
 TELEMETRY_FIELDS = ('V', 'C', 'F', 'D', 'Z')
+ADC_CALIBRATION = struct.Struct('!8f')
 
 
-def _decode_telemetry(kind, payload):
+def _decode_telemetry(kind, payload, calibration=None):
     if kind == b'T':
         return TELEMETRY_VALUES.unpack(payload)
 
     first_pair = int.from_bytes(payload[:3], 'big')
     second_pair = int.from_bytes(payload[3:6], 'big')
-    grid = first_pair >> 12
-    load = first_pair & 0xFFF
-    inverter = second_pair >> 12
-    dc = second_pair & 0xFFF
+    counts = (first_pair >> 12, first_pair & 0xFFF, second_pair >> 12, second_pair & 0xFFF)
     elapsed_time, = struct.unpack_from('!f', payload, 6)
-
-    # Match the sensor calibration in stm32f446xx_control.h.
-    return (
-        (grid / 4095 - 0.5) * 3.3 * 27.5,
-        (load / 4095 - 0.5) * 3.3 * 3.07933,
-        (inverter / 4095 - 0.5) * 3.3 * 3.02730,
-        dc / 4095 * 26.51,
-        elapsed_time,
-    )
+    values = tuple(count * scale + offset for count, (scale, offset) in zip(counts, calibration))
+    return (*values, elapsed_time)
 
 
 def _extract_frames(pending):
@@ -53,6 +47,9 @@ def _extract_frames(pending):
         if kind in TELEMETRY_SIZES:
             body = header + 2
             size = TELEMETRY_SIZES[kind]
+        elif kind == b'C':
+            body = header + 2
+            size = ADC_CALIBRATION.size
         elif kind == b'S':
             if len(pending) - header < 3:
                 break
@@ -73,16 +70,19 @@ def _extract_frames(pending):
     del pending[:header if header != -1 else len(pending)]
 
 
-def _read_frame(wanted=None):
+def _read_frame(wanted=None, deadline=None):
     pending = bytearray()
-    while True:
+    while deadline is None or time.monotonic() < deadline:
         received = ser.read(1)
         if not received:
-            raise TimeoutError("Timed out waiting for a protocol frame")
+            if deadline is None:
+                break
+            continue
         pending.extend(received)
         for kind, payload in _extract_frames(pending):
             if wanted is None or kind in wanted:
                 return kind, payload
+    raise TimeoutError("Timed out waiting for a protocol frame")
 
 
 def readPacket():
@@ -100,7 +100,32 @@ def readHeartBeat():
 
 def readTelemetry():
     kind, payload = _read_frame(TELEMETRY_SIZES)
-    return len(payload), kind, _decode_telemetry(kind, payload)
+    calibration = getADCCalibration() if kind == b'R' else None
+    return len(payload), kind, _decode_telemetry(kind, payload, calibration)
+
+
+def getADCCalibration():
+    global adc_calibration
+    if adc_calibration is not None:
+        return adc_calibration
+
+    previous_timeout = ser.timeout
+    ser.timeout = 0.05
+    try:
+        for _ in range(2):
+            ser.write(b'$X\x05')
+            ser.flush()
+            try:
+                _, payload = _read_frame((b'C',), deadline=time.monotonic() + 0.5)
+                coefficients = ADC_CALIBRATION.unpack(payload)
+                if all(math.isfinite(value) for value in coefficients):
+                    adc_calibration = tuple(zip(coefficients[::2], coefficients[1::2]))
+                    return adc_calibration
+            except TimeoutError:
+                continue
+        raise TimeoutError("No valid ADC calibration response to command 05")
+    finally:
+        ser.timeout = previous_timeout
 
 
 def command(command):
@@ -179,27 +204,45 @@ def testThroughput(duration):
     print(f"Theoretical serial data capacity: {data_capacity:,.0f} bit/s")
     print(f"Estimated line utilization: {wire_rate / ser.baudrate:.1%}")
     if first_sample is not None:
-        fields = dict(zip(TELEMETRY_FIELDS, _decode_telemetry(*first_sample)))
-        print(f"First decoded sample: {fields}")
+        kind, payload = first_sample
+        if kind == b'R' and adc_calibration is None:
+            print("Raw telemetry received, but the board did not supply ADC calibration.")
+        else:
+            values = _decode_telemetry(kind, payload, adc_calibration)
+            print(f"First decoded sample: {dict(zip(TELEMETRY_FIELDS, values))}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', default='COM6', help='serial port (default: COM6)')
-    parser.add_argument('--throughput', type=float, metavar='SECONDS',
-                        help='measure receive throughput with telemetry enabled')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--throughput', type=float, metavar='SECONDS',
+                      help='measure receive throughput with telemetry enabled')
+    mode.add_argument('--adc-calibration', action='store_true',
+                      help='request and print the board ADC calibration')
     args = parser.parse_args()
     if args.throughput is not None and (not math.isfinite(args.throughput) or args.throughput <= 0):
         parser.error('--throughput must be a finite, positive number of seconds')
 
     usartConfig(args.port)
     try:
-        if args.throughput is None:
+        if args.adc_calibration:
+            try:
+                calibration = getADCCalibration()
+            except TimeoutError as error:
+                parser.exit(1, f"{error}\n")
+            for field, (scale, offset) in zip(TELEMETRY_FIELDS, calibration):
+                print(f"{field}: value = count * {scale:.9g} + ({offset:.9g})")
+        elif args.throughput is None:
             command('01')
             time.sleep(2)
             s = readHeartBeat()
             print("Status: "+str(s)+'\n')
         else:
+            try:
+                getADCCalibration()
+            except TimeoutError:
+                pass  # Older firmware can still be measured.
             try:
                 ser.reset_input_buffer()
                 command('01')

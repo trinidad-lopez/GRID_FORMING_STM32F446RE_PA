@@ -74,6 +74,7 @@ int main(void)
 	LED_GPIOInits();
 	while(1)
 	{
+		Protocol_ADCCalibration();
 		Protocol_HeartBeat();
 		Protocol_Telemetry();
 	}

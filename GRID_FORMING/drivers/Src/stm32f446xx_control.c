@@ -909,6 +909,23 @@ void Control_GetRawADCValues(uint16_t values[4], float *elapsed_time)
     *elapsed_time = ElapsedTime;
 }
 
+void Control_GetADCCalibration(Control_ADCCalibration calibration[4])
+{
+    calibration[0] = (Control_ADCCalibration){
+        ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K / ADC_RESOLUTION,
+        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_GRID_VOLTAGE_K
+    };
+    calibration[1] = (Control_ADCCalibration){
+        ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K / ADC_RESOLUTION,
+        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_LOAD_CURRENT_K
+    };
+    calibration[2] = (Control_ADCCalibration){
+        ADC_VOLTAGE_REF * ADC_INV_CURRENT_K / ADC_RESOLUTION,
+        -ADC_OFFSET_VOLTAGE * ADC_VOLTAGE_REF * ADC_INV_CURRENT_K
+    };
+    calibration[3] = (Control_ADCCalibration){ADC_DC_VOLTAGE_K / ADC_RESOLUTION, 0.0f};
+}
+
 /* Update the control inputs each tick and request telemetry every fourth tick.
  * Pass NULL to skip copying the converted values.
  */
