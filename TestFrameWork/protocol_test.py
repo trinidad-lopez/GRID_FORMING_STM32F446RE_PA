@@ -104,14 +104,13 @@ def testHeartBeat():
 
 
 def testThroughput(duration):
-    ser.reset_input_buffer()
+    ser.timeout = min(0.02, duration)
     byte_count = 0
     telemetry_count = 0
     pending = bytearray()
     start = time.perf_counter()
     deadline = start + duration
-    while (remaining := deadline - time.perf_counter()) > 0:
-        ser.timeout = min(0.05, remaining)
+    while time.perf_counter() < deadline:
         received = ser.read(ser.in_waiting or 1)
         byte_count += len(received)
         pending.extend(received)
@@ -165,6 +164,7 @@ if __name__ == "__main__":
             print("Status: "+str(s)+'\n')
         else:
             try:
+                ser.reset_input_buffer()
                 command('01')
                 ser.flush()
                 testThroughput(args.throughput)
