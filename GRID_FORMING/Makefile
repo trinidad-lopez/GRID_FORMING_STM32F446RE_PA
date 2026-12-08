@@ -20,6 +20,8 @@ AS = arm-none-eabi-gcc
 LD = arm-none-eabi-gcc
 OBJCOPY = arm-none-eabi-objcopy
 SIZE = arm-none-eabi-size
+PROGRAMMER ?= STM32_Programmer_CLI
+SWD_ARGS ?= port=SWD
 
 ###############################################################################
 # MCU CONFIG
@@ -75,6 +77,10 @@ OBJ += $(BUILD_DIR)/startup_stm32f446retx.o
 # Rules
 ###############################################################################
 all: $(BUILD_DIR)/$(PROJECT).elf
+
+.PHONY: flash
+flash: $(BUILD_DIR)/$(PROJECT).elf
+	"$(PROGRAMMER)" -c $(SWD_ARGS) -w "$<" -v -rst
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
