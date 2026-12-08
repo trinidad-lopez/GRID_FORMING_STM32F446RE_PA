@@ -17,7 +17,31 @@ def usartConfig(port='COM6'):
 
 
 TELEMETRY_VALUES = struct.Struct('!5f')
+RAW_TELEMETRY_SIZE = 10
+TELEMETRY_SIZES = {b'T': TELEMETRY_VALUES.size, b'R': RAW_TELEMETRY_SIZE}
 TELEMETRY_FIELDS = ('V', 'C', 'F', 'D', 'Z')
+
+
+def _decode_telemetry(kind, payload):
+    if kind == b'T':
+        return TELEMETRY_VALUES.unpack(payload)
+
+    first_pair = int.from_bytes(payload[:3], 'big')
+    second_pair = int.from_bytes(payload[3:6], 'big')
+    grid = first_pair >> 12
+    load = first_pair & 0xFFF
+    inverter = second_pair >> 12
+    dc = second_pair & 0xFFF
+    elapsed_time, = struct.unpack_from('!f', payload, 6)
+
+    # Match the sensor calibration in stm32f446xx_control.h.
+    return (
+        (grid / 4095 - 0.5) * 3.3 * 27.5,
+        (load / 4095 - 0.5) * 3.3 * 3.07933,
+        (inverter / 4095 - 0.5) * 3.3 * 3.02730,
+        dc / 4095 * 26.51,
+        elapsed_time,
+    )
 
 
 def _extract_frames(pending):
@@ -26,9 +50,9 @@ def _extract_frames(pending):
         if len(pending) - header < 2:
             break
         kind = bytes(pending[header + 1:header + 2])
-        if kind == b'T':
+        if kind in TELEMETRY_SIZES:
             body = header + 2
-            size = TELEMETRY_VALUES.size
+            size = TELEMETRY_SIZES[kind]
         elif kind == b'S':
             if len(pending) - header < 3:
                 break
@@ -57,7 +81,7 @@ def _read_frame(wanted=None):
             raise TimeoutError("Timed out waiting for a protocol frame")
         pending.extend(received)
         for kind, payload in _extract_frames(pending):
-            if wanted is None or wanted == kind:
+            if wanted is None or kind in wanted:
                 return kind, payload
 
 
@@ -69,14 +93,14 @@ def readPacket():
 
 
 def readHeartBeat():
-    kind, payload = _read_frame(b'S')
+    kind, payload = _read_frame((b'S',))
     status, frequency, reserved = struct.unpack('!bb2s', payload)
     return len(payload), kind, status, frequency, reserved
 
 
 def readTelemetry():
-    kind, payload = _read_frame(b'T')
-    return len(payload), kind, TELEMETRY_VALUES.unpack(payload)
+    kind, payload = _read_frame(TELEMETRY_SIZES)
+    return len(payload), kind, _decode_telemetry(kind, payload)
 
 
 def command(command):
@@ -123,7 +147,8 @@ def testThroughput(duration):
     ser.timeout = min(0.02, duration)
     byte_count = 0
     telemetry_count = 0
-    first_payload = None
+    payload_bytes = 0
+    first_sample = None
     pending = bytearray()
     start = time.perf_counter()
     deadline = start + duration
@@ -133,10 +158,11 @@ def testThroughput(duration):
         pending.extend(received)
 
         for kind, payload in _extract_frames(pending):
-            if kind == b'T':
+            if kind in TELEMETRY_SIZES:
                 telemetry_count += 1
-                if first_payload is None:
-                    first_payload = payload
+                payload_bytes += len(payload)
+                if first_sample is None:
+                    first_sample = kind, payload
 
     elapsed = time.perf_counter() - start
     parity_bits = int(ser.parity != serial.PARITY_NONE)
@@ -145,15 +171,15 @@ def testThroughput(duration):
     data_capacity = ser.baudrate * ser.bytesize / bits_per_character
     print(f"Received {byte_count:,} bytes and {telemetry_count:,} telemetry frames in {elapsed:.3f} s")
     print(f"Serial data throughput (all received bytes): {byte_count * ser.bytesize / elapsed:,.0f} bit/s")
-    payload_rate = telemetry_count * TELEMETRY_VALUES.size * 8 / elapsed
+    payload_rate = payload_bytes * 8 / elapsed
     print(f"Telemetry payload throughput: {payload_rate:,.0f} bit/s")
     print(f"Telemetry sample rate: {telemetry_count / elapsed:,.1f} samples/s")
     print(f"Estimated UART wire throughput (with framing): {wire_rate:,.0f} bit/s")
     print(f"Theoretical UART line rate: {ser.baudrate:,} bit/s")
     print(f"Theoretical serial data capacity: {data_capacity:,.0f} bit/s")
     print(f"Estimated line utilization: {wire_rate / ser.baudrate:.1%}")
-    if first_payload is not None:
-        fields = dict(zip(TELEMETRY_FIELDS, TELEMETRY_VALUES.unpack(first_payload)))
+    if first_sample is not None:
+        fields = dict(zip(TELEMETRY_FIELDS, _decode_telemetry(*first_sample)))
         print(f"First decoded sample: {fields}")
 
 

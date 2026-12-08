@@ -17,19 +17,14 @@ static DMA_Handle_t DMAx_TXHandle;		//DMA USART	sending packages
 
 static DMA_Handle_t DMAx_RXHandle;		//DMA USART receive packages
 
-float *pBuffer_values; 										//Data packet to be sent via USART
 static uint8_t *pStatus;
 static uint8_t *pFrequency;
 
 uint8_t heartbeat_package[7];
-enum
-{
-    TELEMETRY_HEADER_SIZE = 2,
-    TELEMETRY_VALUE_COUNT = 5
-};
-
-/* Fixed frame: $T followed by five big-endian floats in V, C, F, D, Z order. */
-uint8_t telemetry_package[TELEMETRY_HEADER_SIZE + TELEMETRY_VALUE_COUNT * sizeof(uint32_t)] = {'$', 'T'};
+/* $R, four packed 12-bit counts (V, C, F, D), then a big-endian float Z. */
+enum { TELEMETRY_PAYLOAD_SIZE = 6 + sizeof(uint32_t) };
+static uint8_t telemetry_pending[TELEMETRY_PAYLOAD_SIZE];
+static uint8_t telemetry_package[2 + TELEMETRY_PAYLOAD_SIZE] = {'$', 'R'};
 
 uint8_t receive_data[3];
 
@@ -297,7 +292,6 @@ void DMAx_Inits(uint8_t usart_n)
  * @param[in]		pGPIOx_RX -Base address of the GPIO port for USART RX
  * @param[in]		Pin_TX -Pin number for USART TX
  * @param[in]		Pin_RX -Pin number for USART RX
- * @param[in]		Buffer_values -Buffer for values in telemetry package
  * @param[in]		Buffer_heartbeat -Buffer for values in heartbeart package
  *
  * @return			-none
@@ -308,7 +302,7 @@ void DMAx_Inits(uint8_t usart_n)
  * 					USARTx_Inits
  * 					DMAx_Inits
  */
-void ProtocolInit(USART_RegDef_t *pUSARTx, GPIO_RegDef_t *pGPIOx_TX, GPIO_RegDef_t *pGPIOx_RX , uint8_t Pin_TX, uint8_t Pin_RX ,float *Buffer_values, uint8_t *Buffer_heartbeat)
+void ProtocolInit(USART_RegDef_t *pUSARTx, GPIO_RegDef_t *pGPIOx_TX, GPIO_RegDef_t *pGPIOx_RX , uint8_t Pin_TX, uint8_t Pin_RX, uint8_t *Buffer_heartbeat)
 {
 	uint8_t usart_n;
 	for(usart_n = 0; pUSARTx != usart[usart_n]; usart_n++);
@@ -323,7 +317,6 @@ void ProtocolInit(USART_RegDef_t *pUSARTx, GPIO_RegDef_t *pGPIOx_TX, GPIO_RegDef
 	heartbeat_package[5] = 0;
 	heartbeat_package[6] = 0;
 
-	pBuffer_values = Buffer_values;
 	pStatus = &Buffer_heartbeat[0];
 	pFrequency = &Buffer_heartbeat[1];
 }
@@ -453,20 +446,27 @@ void Protocol_HeartBeat(void)
 	DMA_StartTransfer(&DMAx_TXHandle);
 }
 
-/**
- * @fn				Protocol_Telemetry_EN
- *
- * @brief			-Enable Flag Telemetry send request
- *
- * @param[in]		-none
- *
- * @return			-none
- *
- * @note			-none
- */
-void Protocol_Telemetry_EN(void)
+/* Publish the newest telemetry payload from the sampling interrupt. */
+void Protocol_Telemetry_EN(const uint16_t adc_values[4], float elapsed_time)
 {
-	telemetry_status = ENABLE;
+    uint8_t *payload = telemetry_pending;
+    for (uint8_t pair = 0; pair < 2; pair++)
+    {
+        uint16_t first = adc_values[pair * 2];
+        uint16_t second = adc_values[pair * 2 + 1];
+        payload[0] = (uint8_t)(first >> 4);
+        payload[1] = (uint8_t)((first << 4) | (second >> 8));
+        payload[2] = (uint8_t)second;
+        payload += 3;
+    }
+
+    uint32_t time_bits;
+    memcpy(&time_bits, &elapsed_time, sizeof(time_bits));
+    payload[0] = (uint8_t)(time_bits >> 24);
+    payload[1] = (uint8_t)(time_bits >> 16);
+    payload[2] = (uint8_t)(time_bits >> 8);
+    payload[3] = (uint8_t)time_bits;
+    telemetry_status = ENABLE;
 }
 
 /**
@@ -492,16 +492,11 @@ void Protocol_Telemetry(void)
 	if(dma_ready == DISABLE) return;
 	if(telemetry_status == DISABLE) return;
 	USART_ClearFlag(USARTxHandle.pUSARTx, USART_TC_FLAG);
-	for (uint8_t index = 0; index < TELEMETRY_VALUE_COUNT; index++)
-	{
-		uint32_t bits;
-		memcpy(&bits, &pBuffer_values[index], sizeof(bits));
-		uint8_t *payload = &telemetry_package[TELEMETRY_HEADER_SIZE + index * sizeof(bits)];
-		payload[0] = (uint8_t)(bits >> 24);
-		payload[1] = (uint8_t)(bits >> 16);
-		payload[2] = (uint8_t)(bits >> 8);
-		payload[3] = (uint8_t)bits;
-	}
+    uint32_t primask;
+    /* Keep the ADC counts and timestamp from the same sample. */
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
+    memcpy(&telemetry_package[2], telemetry_pending, sizeof(telemetry_pending));
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
 
 	dma_ready = DISABLE;
 	dma_transfer_mode = DMA_TR_TELEMETRY;

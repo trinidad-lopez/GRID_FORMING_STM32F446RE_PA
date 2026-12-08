@@ -5,6 +5,8 @@
  *      Author: jiperez
  */
 
+#include <stddef.h>
+
 #include "stm32f446xx_control.h"
 
 static GPIO_Handle_t PWM_EN;
@@ -72,7 +74,8 @@ __vo static uint8_t Buffer_Ready_Flag_delayed_i_L = RESET;
 
 static uint8_t index = 0;
 
-uint32_t raw_sensor_value[4];
+volatile uint32_t raw_sensor_value[4];
+static uint16_t sensor_adc_values[4];
 
 float ElapsedTime = START_TIME;	//Elapsed time variable
 
@@ -888,42 +891,47 @@ void Refresh_Duty_Cycle(float var)
 	TIM_PWM_DutyCycle(&TIM_4, &TIM4_PWM_Channel_2, (float)((-var*0.5) + 0.5)*(TIM4->ARR));
 }
 
-/*********************************************************************************************************************************************************************
- * @fn                     Control_ReadSensors
- *
- * @brief                  Reads raw ADC sensor values, normalizes them to a [-1, 1] range, updates global variables, and optionally stores them in the provided buffer.
- * 
- * @param                  values – Pointer to a float array where processed sensor values will be stored (size ≥ 5).
- *
- * @return                 uint8_t – Returns `valid_send` flag indicating whether new data was stored (FLAG_SET or FLAG_RESET).
- * 
- * @note                   - Converts raw ADC readings (12-bit resolution) to normalized values using the formula: ((raw / 4095) - 0.5) * 2.
- *                         - Updates global variables: `v_g`, `i_inv`, `i_L`, `v_cd`, and increments `ElapsedTime` based on sampling rate (9600 Hz).
- *                         - Stores values in the array only when `valid_send == FLAG_SET`; otherwise toggles the flag.
- *                         - The output array contains: [v_g, i_L, i_inv, v_cd, ElapsedTime].
- *
- * @Requirements           TO-DO
- * 
- *********************************************************************************************************************************************************************/
+void Control_GetConvertedValues(float values[5])
+{
+    values[0] = v_g;
+    values[1] = i_L;
+    values[2] = i_inv;
+    values[3] = v_cd;
+    values[4] = ElapsedTime;
+}
+
+void Control_GetRawADCValues(uint16_t values[4], float *elapsed_time)
+{
+    for (uint8_t channel = 0; channel < 4; channel++)
+    {
+        values[channel] = sensor_adc_values[channel];
+    }
+    *elapsed_time = ElapsedTime;
+}
+
+/* Update the control inputs each tick and request telemetry every fourth tick.
+ * Pass NULL to skip copying the converted values.
+ */
 uint8_t Control_ReadSensors(float* values)
 {
 	sent++;
 	index++;
-	v_g = 	(raw_sensor_value[0]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_GRID_VOLTAGE_K;
-	i_inv = (raw_sensor_value[1]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_INV_CURRENT_K;
-	i_L = 	(raw_sensor_value[2]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_LOAD_CURRENT_K;
-	v_cd = 	(raw_sensor_value[3]/ADC_RESOLUTION)*ADC_DC_VOLTAGE_K;
+    sensor_adc_values[0] = raw_sensor_value[0];
+    sensor_adc_values[2] = raw_sensor_value[1];
+    sensor_adc_values[1] = raw_sensor_value[2];
+    sensor_adc_values[3] = raw_sensor_value[3];
+
+	v_g = 	(sensor_adc_values[0]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_GRID_VOLTAGE_K;
+	i_inv = (sensor_adc_values[2]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_INV_CURRENT_K;
+	i_L = 	(sensor_adc_values[1]/ADC_RESOLUTION - ADC_OFFSET_VOLTAGE)*ADC_VOLTAGE_REF*ADC_LOAD_CURRENT_K;
+	v_cd = 	(sensor_adc_values[3]/ADC_RESOLUTION)*ADC_DC_VOLTAGE_K;
 	ElapsedTime += SAMPLING_PERIOD;	
 
 	if(index >= 160) index = RESET; //Resets index after one full cycle of 60 Hz at 9.6 kHz sampling rate
 
 	if(sent == 4)
 	{
-		values[0] = v_g;
-		values[1] = i_L ;
-		values[2] = i_inv;
-		values[3] = v_cd;
-		values[4] = ElapsedTime;
+		if (values != NULL) Control_GetConvertedValues(values);
 		valid_send = FLAG_RESET;
 		sent = RESET;
 	}else

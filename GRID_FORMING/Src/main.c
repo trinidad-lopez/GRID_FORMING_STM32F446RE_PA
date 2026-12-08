@@ -38,8 +38,6 @@
 #include <string.h>
 #include "stm32f446xx.h"
 
-float packets_value[5]; 	//Data packet to be sent via UART
-
 uint8_t testvar = 0;
  
 uint8_t heartbeat[2];
@@ -68,11 +66,10 @@ int main(void)
 	ControlInit();
 	Control_Stop();
 
-	ProtocolInit(USART2, GPIOA, GPIOA, GPIO_PIN_NO_2, GPIO_PIN_NO_3, packets_value, heartbeat);
+	ProtocolInit(USART2, GPIOA, GPIOA, GPIO_PIN_NO_2, GPIO_PIN_NO_3, heartbeat);
 	Protocol_TIMInit(TIM3);
 	Protocol_Start();
 
-	//Call Protocol_Telemetry_EN() to send values in @packets_value
 
 	LED_GPIOInits();
 	while(1)
@@ -164,7 +161,13 @@ void TIM2_IRQHandler(void)
 {
 	TIM2_IRQHandling();
 
-	if(Control_ReadSensors(packets_value) == FLAG_RESET) Protocol_Telemetry_EN();
+	if (Control_ReadSensors(NULL) == FLAG_RESET)
+    {
+        uint16_t adc_values[4];
+        float elapsed_time;
+        Control_GetRawADCValues(adc_values, &elapsed_time);
+        Protocol_Telemetry_EN(adc_values, elapsed_time);
+    }
 	
 	Control_DutyCycle();
 

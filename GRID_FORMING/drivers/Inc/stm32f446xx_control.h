@@ -59,6 +59,12 @@ void Refresh_Duty_Cycle(float var);
 
 uint8_t Control_ReadSensors(float* values);
 
+/* Latest V, C, F, D and elapsed time in seconds. */
+void Control_GetConvertedValues(float values[5]);
+
+/* Latest V, C, F, D ADC counts and their elapsed time in seconds. */
+void Control_GetRawADCValues(uint16_t values[4], float *elapsed_time);
+
 void Control_DutyCycle(void);
 
 void Control_Mode(uint8_t *status);
