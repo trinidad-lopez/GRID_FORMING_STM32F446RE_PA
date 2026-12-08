@@ -16,53 +16,68 @@ def usartConfig(port='COM6'):
     ser.open()
 
 
-def readPacket():
-    while(True):
-        if(ser.is_open):
-            while(True):
-                s = ser.read(1)
-                if(chr(s[0]) == '$'):
-                    s = ser.read(1)
-                    if(chr(s[0]) != 'S'):
-                        s = ser.read(5)
-                    else:
-                        s = ser.read(3)
-                    break
+TELEMETRY_VALUES = struct.Struct('!5f')
+TELEMETRY_FIELDS = ('V', 'C', 'F', 'D', 'Z')
+
+
+def _extract_frames(pending):
+    offset = 0
+    while (header := pending.find(b'$', offset)) != -1:
+        if len(pending) - header < 2:
             break
-    return s
+        kind = bytes(pending[header + 1:header + 2])
+        if kind == b'T':
+            body = header + 2
+            size = TELEMETRY_VALUES.size
+        elif kind == b'S':
+            if len(pending) - header < 3:
+                break
+            if pending[header + 2] != 4:
+                offset = header + 1
+                continue
+            body = header + 3
+            size = 4
+        else:
+            offset = header + 1
+            continue
+
+        end = body + size
+        if end > len(pending):
+            break
+        yield kind, bytes(pending[body:end])
+        offset = end
+    del pending[:header if header != -1 else len(pending)]
+
+
+def _read_frame(wanted=None):
+    pending = bytearray()
+    while True:
+        received = ser.read(1)
+        if not received:
+            raise TimeoutError("Timed out waiting for a protocol frame")
+        pending.extend(received)
+        for kind, payload in _extract_frames(pending):
+            if wanted is None or wanted == kind:
+                return kind, payload
+
+
+def readPacket():
+    kind, payload = _read_frame()
+    if kind == b'S':
+        return bytes([len(payload)]) + payload[:2]
+    return payload
+
 
 def readHeartBeat():
-    while(True):
-        print("Checking if port is open to receive heartbeat\n")
-        if(ser.is_open):
-            print("Port open")
-            ser.reset_input_buffer()
-            while(True):
-                s = ser.read(1)
-                if(chr(s[0]) == '$'):
-                    t = ser.read(1)
-                    if(chr(t[0]) == 'S'):
-                        len = struct.unpack('!b', ser.read(1))[0]
-                        s = struct.unpack('!b', ser.read(1))[0]
-                        f = struct.unpack('!b', ser.read(1))[0]
-                        r = ser.read(2)
-                        break
-            break
-    return len, t, s, f, r
+    kind, payload = _read_frame(b'S')
+    status, frequency, reserved = struct.unpack('!bb2s', payload)
+    return len(payload), kind, status, frequency, reserved
+
 
 def readTelemetry():
-    while(True):
-        if(ser.is_open):
-            while(True):
-                s = ser.read(1)
-                if(chr(s[0]) == '$'):
-                    t = ser.read(1)
-                    if(chr(t[0]) != 'S'):
-                        len = struct.unpack('!b', ser.read(1))[0]
-                        v = struct.unpack('!f', ser.read(4))
-                        break
-            break
-    return len, t, v
+    kind, payload = _read_frame(b'T')
+    return len(payload), kind, TELEMETRY_VALUES.unpack(payload)
+
 
 def command(command):
     while(True):
@@ -93,8 +108,9 @@ def testCommands():
 def testTelemetry():
     while(True):
         if(ser.is_open):
-            len, t, value = readTelemetry()
-            print("Packet: "+str(t)+"Long: "+f"{len}| {value} \n")
+            length, kind, values = readTelemetry()
+            fields = dict(zip(TELEMETRY_FIELDS, values))
+            print(f"Packet {kind!r} ({length} payload bytes): {fields}")
 
 def testHeartBeat():
     while(True):
@@ -107,6 +123,7 @@ def testThroughput(duration):
     ser.timeout = min(0.02, duration)
     byte_count = 0
     telemetry_count = 0
+    first_payload = None
     pending = bytearray()
     start = time.perf_counter()
     deadline = start + duration
@@ -115,22 +132,11 @@ def testThroughput(duration):
         byte_count += len(received)
         pending.extend(received)
 
-        # Both telemetry and heartbeat frames have a four-byte body.
-        offset = 0
-        while (header := pending.find(b'$', offset)) != -1:
-            if len(pending) - header < 7:
-                offset = header
-                break
-            kind, length = pending[header + 1:header + 3]
-            if not (ord('A') <= kind <= ord('Z') and length == 4):
-                offset = header + 1
-                continue
-            if kind != ord('S'):
+        for kind, payload in _extract_frames(pending):
+            if kind == b'T':
                 telemetry_count += 1
-            offset = header + 7
-        else:
-            offset = len(pending)
-        del pending[:offset]
+                if first_payload is None:
+                    first_payload = payload
 
     elapsed = time.perf_counter() - start
     parity_bits = int(ser.parity != serial.PARITY_NONE)
@@ -139,11 +145,16 @@ def testThroughput(duration):
     data_capacity = ser.baudrate * ser.bytesize / bits_per_character
     print(f"Received {byte_count:,} bytes and {telemetry_count:,} telemetry frames in {elapsed:.3f} s")
     print(f"Serial data throughput (all received bytes): {byte_count * ser.bytesize / elapsed:,.0f} bit/s")
-    print(f"Telemetry payload throughput (four bytes per frame): {telemetry_count * 32 / elapsed:,.0f} bit/s")
+    payload_rate = telemetry_count * TELEMETRY_VALUES.size * 8 / elapsed
+    print(f"Telemetry payload throughput: {payload_rate:,.0f} bit/s")
+    print(f"Telemetry sample rate: {telemetry_count / elapsed:,.1f} samples/s")
     print(f"Estimated UART wire throughput (with framing): {wire_rate:,.0f} bit/s")
     print(f"Theoretical UART line rate: {ser.baudrate:,} bit/s")
     print(f"Theoretical serial data capacity: {data_capacity:,.0f} bit/s")
     print(f"Estimated line utilization: {wire_rate / ser.baudrate:.1%}")
+    if first_payload is not None:
+        fields = dict(zip(TELEMETRY_FIELDS, TELEMETRY_VALUES.unpack(first_payload)))
+        print(f"First decoded sample: {fields}")
 
 
 if __name__ == "__main__":

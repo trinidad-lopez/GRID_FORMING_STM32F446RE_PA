@@ -5,6 +5,8 @@
  *      Author: jtlopez
  */
 
+#include <string.h>
+
 #include "stm32f446xx_protocol.h"
 
 static USART_Handle_t USARTxHandle;
@@ -15,13 +17,19 @@ static DMA_Handle_t DMAx_TXHandle;		//DMA USART	sending packages
 
 static DMA_Handle_t DMAx_RXHandle;		//DMA USART receive packages
 
-char packets_keys[] = {'V','C','F','D','Z','S','X','N'};
 float *pBuffer_values; 										//Data packet to be sent via USART
 static uint8_t *pStatus;
 static uint8_t *pFrequency;
 
 uint8_t heartbeat_package[7];
-uint8_t telemetry_package[35];
+enum
+{
+    TELEMETRY_HEADER_SIZE = 2,
+    TELEMETRY_VALUE_COUNT = 5
+};
+
+/* Fixed frame: $T followed by five big-endian floats in V, C, F, D, Z order. */
+uint8_t telemetry_package[TELEMETRY_HEADER_SIZE + TELEMETRY_VALUE_COUNT * sizeof(uint32_t)] = {'$', 'T'};
 
 uint8_t receive_data[3];
 
@@ -315,23 +323,6 @@ void ProtocolInit(USART_RegDef_t *pUSARTx, GPIO_RegDef_t *pGPIOx_TX, GPIO_RegDef
 	heartbeat_package[5] = 0;
 	heartbeat_package[6] = 0;
 
-	/*Telemetry Package Stucture*/
-	telemetry_package[0] = '$';
-	telemetry_package[1] = 'V';
-	telemetry_package[2] = 4;
-	telemetry_package[7] = '$';
-	telemetry_package[8] = 'C';
-	telemetry_package[9] = 4;
-	telemetry_package[14] = '$';
-	telemetry_package[15] = 'F';
-	telemetry_package[16] = 4;
-	telemetry_package[21] = '$';
-	telemetry_package[22] = 'D';
-	telemetry_package[23] = 4;
-	telemetry_package[28] = '$';
-	telemetry_package[29] = 'Z';
-	telemetry_package[30] = 4;
-
 	pBuffer_values = Buffer_values;
 	pStatus = &Buffer_heartbeat[0];
 	pFrequency = &Buffer_heartbeat[1];
@@ -463,30 +454,6 @@ void Protocol_HeartBeat(void)
 }
 
 /**
- * @fn				getValue_Variable
- *
- * @brief			-For given variable symbol, returns value of byte in position for given index
- *
- * @param[in]		s -Variable symbol
- * @param[in]		byteIndex -Index of byte position
- *
- * @return			-none
- *
- * @note			-none
- * 
- * @callby			Protocol_Telemetry
- */
-uint8_t getValue_Variable(char s, uint8_t byteIndex)
-{
-	uint8_t x;
-	for(x = 0; packets_keys[x] != s; x++);
-
-	uint32_t *p = (uint32_t*)&pBuffer_values[x];
-
-	return (*p >> ((3-byteIndex)*8)) & 0xFF;
-}
-
-/**
  * @fn				Protocol_Telemetry_EN
  *
  * @brief			-Enable Flag Telemetry send request
@@ -516,7 +483,6 @@ void Protocol_Telemetry_EN(void)
  * @Requirement		7.3.2 [020.C10]
  * 
  * @calls			USART_ClearFlag
- * 					getValue_Variable
  * 					DMA_SetAdresses
  * 					DMA_StartTransfer
  * 
@@ -526,36 +492,22 @@ void Protocol_Telemetry(void)
 	if(dma_ready == DISABLE) return;
 	if(telemetry_status == DISABLE) return;
 	USART_ClearFlag(USARTxHandle.pUSARTx, USART_TC_FLAG);
-	telemetry_package[3] = getValue_Variable('V', 0);
-	telemetry_package[4] = getValue_Variable('V', 1);
-	telemetry_package[5] = getValue_Variable('V', 2);
-	telemetry_package[6] = getValue_Variable('V', 3);
-
-	telemetry_package[10] = getValue_Variable('C', 0);
-	telemetry_package[11] = getValue_Variable('C', 1);
-	telemetry_package[12] = getValue_Variable('C', 2);
-	telemetry_package[13] = getValue_Variable('C', 3);
-
-	telemetry_package[17] = getValue_Variable('F', 0);
-	telemetry_package[18] = getValue_Variable('F', 1);
-	telemetry_package[19] = getValue_Variable('F', 2);
-	telemetry_package[20] = getValue_Variable('F', 3);
-
-	telemetry_package[24] = getValue_Variable('D', 0);
-	telemetry_package[25] = getValue_Variable('D', 1);
-	telemetry_package[26] = getValue_Variable('D', 2);
-	telemetry_package[27] = getValue_Variable('D', 3);
-
-	telemetry_package[31] = getValue_Variable('Z', 0);
-	telemetry_package[32] = getValue_Variable('Z', 1);
-	telemetry_package[33] = getValue_Variable('Z', 2);
-	telemetry_package[34] = getValue_Variable('Z', 3);
+	for (uint8_t index = 0; index < TELEMETRY_VALUE_COUNT; index++)
+	{
+		uint32_t bits;
+		memcpy(&bits, &pBuffer_values[index], sizeof(bits));
+		uint8_t *payload = &telemetry_package[TELEMETRY_HEADER_SIZE + index * sizeof(bits)];
+		payload[0] = (uint8_t)(bits >> 24);
+		payload[1] = (uint8_t)(bits >> 16);
+		payload[2] = (uint8_t)(bits >> 8);
+		payload[3] = (uint8_t)bits;
+	}
 
 	dma_ready = DISABLE;
 	dma_transfer_mode = DMA_TR_TELEMETRY;
 
 	DMA_SetAddresses(&DMAx_TXHandle, (void*)telemetry_package, (void*)&USARTxHandle.pUSARTx->DR);
-	DMA_ConfigureBuffer(&DMAx_TXHandle, 35);
+	DMA_ConfigureBuffer(&DMAx_TXHandle, sizeof(telemetry_package));
 	DMA_StartTransfer(&DMAx_TXHandle);
 }
 
